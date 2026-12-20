@@ -41,14 +41,22 @@ const MAX_MESSAGE = 12000;
 const MAX_MESSAGES = 80;
 const CONTEXT_SOFT_LIMIT = 24000;
 const CONTEXT_HARD_LIMIT = 32000;
-const MODELS = ["deepseek-ai/DeepSeek-V3.2", "deepseek-ai/DeepSeek-R1"] as const;
-const MODEL_CONTEXT: Record<string, number> = {
-  "deepseek-ai/DeepSeek-V3.2": 128000,
-  "deepseek-ai/DeepSeek-R1": 163840,
+const MODEL_FAST = "deepseek-ai/DeepSeek-V3.2";
+const MODEL_REASONING = "deepseek-ai/DeepSeek-R1";
+const MODELS = [MODEL_FAST, MODEL_REASONING] as const;
+type ChatModel = (typeof MODELS)[number];
+const MODEL_CONTEXT: Record<ChatModel, number> = {
+  [MODEL_FAST]: 128000,
+  [MODEL_REASONING]: 163840,
 };
 const MODEL_TITLE = "Qwen/Qwen3.5-9B";
 const MODEL_HELPER = "Qwen/Qwen3.5-35B-A3B";
+type AllowedModel = ChatModel | typeof MODEL_TITLE | typeof MODEL_HELPER;
 const SYSTEM_PROMPT = "You are a helpful assistant.";
+
+function isChatModel(model: unknown): model is ChatModel {
+  return MODELS.some(allowed => allowed === model);
+}
 
 function esc(s: string) {
   return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
@@ -197,8 +205,8 @@ function appPage() {
     <form class="form" id="form">
       <textarea id="input" maxlength="${MAX_MESSAGE}" placeholder="请输入文本"></textarea>
       <select id="model" class="model-select" title="模型">
-        <option value="deepseek-ai/DeepSeek-V3.2">快速</option>
-        <option value="deepseek-ai/DeepSeek-R1">推理</option>
+        <option value="${MODEL_FAST}">快速</option>
+        <option value="${MODEL_REASONING}">推理</option>
       </select>
       <button class="send" id="sendBtn" type="submit">发送</button>
     </form>
@@ -210,8 +218,9 @@ function appPage() {
 const $=s=>document.querySelector(s);
 const historyEl=$('#history'), messagesEl=$('#messages'), input=$('#input'), sendBtn=$('#sendBtn');
 const sidebar=$('#sidebar'), scrim=$('#scrim');
-const MODEL_CTX={"deepseek-ai/DeepSeek-V3.2":128000,"deepseek-ai/DeepSeek-R1":163840};
-let currentId=null, currentModel='deepseek-ai/DeepSeek-V3.2', csrfToken='', userRole='user';
+const MODEL_CTX=${JSON.stringify(MODEL_CONTEXT)};
+const CHAT_MODELS=${JSON.stringify(MODELS)};
+let currentId=null, currentModel=CHAT_MODELS[0], csrfToken='', userRole='user';
 let sessionMeta={totalThinkingMs:0,totalPromptTokens:0,totalCompletionTokens:0,totalTokens:0,ctxTokens:0};
 let abortCtrl=null;
 let isStreaming=false;
@@ -439,7 +448,7 @@ async function openChat(id){
   if(!r.ok)return;
   const c=await r.json();
   currentId=c.id;
-  currentModel=c.model||currentModel;
+  currentModel=CHAT_MODELS.includes(c.model)?c.model:CHAT_MODELS[0];
   const modelEl=$('#model');
   if(modelEl)modelEl.value=currentModel;
   $('#title').textContent=c.title||'New Chat';
@@ -664,14 +673,18 @@ async function rateLimited(env: Env, ip: string) {
   return false;
 }
 
-async function sf(env: Env, messages: any[], model: string, stream: boolean, extra: Record<string, unknown> = {}) {
+async function sf(env: Env, messages: any[], model: AllowedModel, stream: boolean) {
+  // 强制校验每次发往 SiliconFlow 的模型，阻止白名单外的请求产生费用。
+  if (!isChatModel(model) && model !== MODEL_TITLE && model !== MODEL_HELPER) {
+    throw new Error("Unsupported model");
+  }
   const body: any = {
     model,
     messages,
     stream,
-    temperature: model.includes("R1") ? 0.6 : 0.7,
-    ...extra,
+    temperature: model === MODEL_REASONING ? 0.6 : 0.7,
   };
+  if (model === MODEL_REASONING) body.thinking_budget = 8192;
   if (stream) body.stream_options = { include_usage: true };
   const r = await fetch("https://api.siliconflow.cn/v1/chat/completions", {
     method: "POST",
@@ -945,10 +958,11 @@ app.post("/api/chat", async c => {
   if (!(await sessionUser(c))) return c.json({ error: "Unauthorized" }, 401);
   if (!(await checkCsrf(c))) return c.json({ error: "CSRF validation failed" }, 403);
 
-  const b = await c.req.json<{ chatId?: string; model?: string; message?: string; truncateAfterUser?: boolean }>();
+  const b = await c.req.json<{ chatId?: string; model?: unknown; message?: string; truncateAfterUser?: boolean }>();
   const message = String(b.message || "").trim();
   if (!message || message.length > MAX_MESSAGE) return c.text("Invalid message", 400);
-  const model = MODELS.includes(b.model as any) ? (b.model as string) : MODELS[0];
+  const model = b.model === undefined ? MODEL_FAST : b.model;
+  if (!isChatModel(model)) return c.text("Unsupported chat model", 400);
   const rawChatId = b.chatId != null ? String(b.chatId).trim() : "";
   const id = isValidChatId(rawChatId) ? rawChatId : crypto.randomUUID();
   const truncateAfterUser = !!b.truncateAfterUser;
@@ -1012,16 +1026,14 @@ app.post("/api/chat", async c => {
 
   const upstreamMessages: any[] = chat.messages.map(m => {
     const o: any = { role: m.role, content: m.content };
-    if (m.reasoning && model.includes("R1")) o.reasoning_content = m.reasoning;
+    if (m.reasoning && model === MODEL_REASONING) o.reasoning_content = m.reasoning;
     return o;
   });
 
   const started = Date.now();
   let r: Response;
   try {
-    const extra: Record<string, unknown> = {};
-    if (model.includes("R1")) extra.thinking_budget = 8192;
-    r = await sf(c.env, upstreamMessages, model, true, extra);
+    r = await sf(c.env, upstreamMessages, model, true);
   } catch (e: any) {
     return c.text(e?.message || "Upstream error", 502);
   }
