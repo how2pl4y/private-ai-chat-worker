@@ -4,16 +4,25 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-09-18",
   "keep_vars": true,
-  "kv_namespaces": [
-    {
-      "binding": "CHAT_KV",
-      "id": "15bcf432051243bdacbda374a09cf040"
-    }
-  ],
   "r2_buckets": [
     {
       "binding": "CHAT_R2",
       "bucket_name": "private-ai-chat"
     }
-  ]
+  ],
+  "vars": {
+    "APP_ID": "private-ai-chat",
+    "APP_ORIGIN": "https://ai.10171017.xyz",
+    "AUTH_ORIGIN": "https://key.10171017.xyz"
+  },
+  "services": [
+    {
+      "binding": "AUTH",
+      "service": "1017-key",
+      "entrypoint": "AuthService"
+    }
+  ],
+  "assets": {
+    "directory": "./public"
+  }
 }

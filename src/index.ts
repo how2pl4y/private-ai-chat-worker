@@ -1,15 +1,22 @@
 import { Hono } from "hono";
-import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { createMiddleware } from "hono/factory";
+import { AuthError, create1017Key, type User } from "./1017k.js";
 
 interface Env {
-  CHAT_KV: KVNamespace;
+  AUTH: object;
+  APP_ID: string;
+  APP_ORIGIN: string;
+  AUTH_ORIGIN: string;
+  APP_SECRET: string;
+  TX_SECRET: string;
   CHAT_R2: R2Bucket;
-  ADMIN_USERNAME: string;
-  ADMIN_PASSWORD: string;
-  USER_USERNAME: string;
-  USER_PASSWORD: string;
   SILICONFLOW_API_KEY: string;
 }
+
+type AppEnv = {
+  Bindings: Env;
+  Variables: { key: ReturnType<typeof create1017Key>; user: User };
+};
 
 type Role = "system" | "user" | "assistant";
 type ChatMessage = {
@@ -35,8 +42,7 @@ type ChatRecord = {
   totalTokens?: number;
 };
 
-const app = new Hono<{ Bindings: Env }>();
-const SESSION_TTL = 60 * 60 * 24 * 7;
+const app = new Hono<AppEnv>();
 const MAX_MESSAGE = 12000;
 const MAX_MESSAGES = 80;
 const CONTEXT_SOFT_LIMIT = 24000;
@@ -140,12 +146,11 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer;tr
 .send.stop:hover{background:linear-gradient(135deg,#fca5a5,#f87171)}
 .login{min-height:100dvh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 50% 20%,#141a24 0%,var(--bg) 70%)}
 .card{width:min(400px,100%);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:28px;box-shadow:var(--shadow)}
-.card h1{margin:0 0 6px;font-size:1.5rem;letter-spacing:-.02em}.field{display:block;margin:16px 0}
-.field input{width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:#0a0e14;outline:0;transition:border-color .15s}
-.field input:focus{border-color:var(--accent2);box-shadow:0 0 0 3px rgba(126,182,255,.15)}
-.login button{width:100%;padding:12px;border:0;border-radius:10px;background:linear-gradient(135deg,#e8eef6,#d0d8e4);color:#0d1117;font-weight:600;margin-top:4px}
-.login button:hover{background:linear-gradient(135deg,#f0f4fa,#dce4f0)}
-.error{color:var(--danger);margin-bottom:12px;font-size:13px}
+.card h1{margin:0 0 6px;font-size:1.5rem;letter-spacing:-.02em}
+.card p{color:var(--muted);margin:0 0 18px}
+key1017-account{flex-shrink:0}
+.notice{position:fixed;z-index:100;top:12px;left:50%;transform:translateX(-50%);max-width:calc(100% - 24px);padding:10px 14px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);color:var(--text)}
+.notice a{color:var(--accent);margin-left:8px}.notice button{background:none;border:0;color:var(--muted);margin-left:8px}
 .scrim{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(4px);z-index:25}
 @media(max-width:700px){
   .sidebar{position:fixed;left:0;top:0;bottom:0;width:min(86vw,300px);transform:translateX(0);box-shadow:12px 0 40px rgba(0,0,0,.5)}
@@ -162,15 +167,13 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer;tr
 </style></head><body>${body}${scripts}</body></html>`;
 }
 
-function loginPage(error = "") {
+const accountScript = '<script type="module" src="/assets/1017k-ui.js"></script>';
+
+function signedOutPage() {
   return page(
-    "Login",
-    `<div class="login"><form class="card" method="post" action="/login">
-<h1>Chat1017</h1><p style="color:var(--muted)">sign in</p>
-${error ? `<div class="error">${esc(error)}</div>` : ""}
-<label class="field">Username<input name="username" autocomplete="username" maxlength="128" required></label>
-<label class="field">Password<input type="password" name="password" autocomplete="current-password" maxlength="256" required></label>
-<button>Sign in</button></form></div>`
+    "Chat1017",
+    '<div class="login"><div class="card"><h1>Chat1017</h1><p>已退出登录</p><key1017-login-button theme="dark" return-to="/chat">使用 1017K 统一通行证 登录</key1017-login-button></div></div>',
+    accountScript
   );
 }
 
@@ -181,7 +184,7 @@ function appPage() {
   <div class="brand"><span>Chat1017</span><button type="button" class="close-sb" id="closeSidebar" aria-label="关闭">✕</button></div>
   <button class="new" id="newChat">＋ New Chat</button>
   <div class="history" id="history"></div>
-  <div class="footer"><button class="del del-all" id="deleteAll" type="button">Delete all chats</button><button class="del" id="logout" type="button">Logout</button></div>
+  <div class="footer"><button class="del del-all" id="deleteAll" type="button" hidden>Delete all chats</button></div>
 </aside>
 <main class="main">
   <header class="top">
@@ -196,6 +199,7 @@ function appPage() {
         </div>
       </div>
     </div>
+    <key1017-account theme="dark" compact return-to="/chat"></key1017-account>
   </header>
   <section class="messages" id="messages">
     <div class="msg"><div class="role">Assistant</div><div class="bubble">你好，有什么可以帮你的？</div></div>
@@ -203,12 +207,12 @@ function appPage() {
   <div class="composer">
     <div class="ctxbar" title="上下文占用"><div class="ctxfill" id="ctxfill"></div></div>
     <form class="form" id="form">
-      <textarea id="input" maxlength="${MAX_MESSAGE}" placeholder="请输入文本"></textarea>
+      <textarea id="input" disabled maxlength="${MAX_MESSAGE}" placeholder="请输入文本"></textarea>
       <select id="model" class="model-select" title="模型">
         <option value="${MODEL_FAST}">快速</option>
         <option value="${MODEL_REASONING}">推理</option>
       </select>
-      <button class="send" id="sendBtn" type="submit">发送</button>
+      <button class="send" id="sendBtn" type="submit" disabled>发送</button>
     </form>
   </div>
 </main>
@@ -220,7 +224,8 @@ const historyEl=$('#history'), messagesEl=$('#messages'), input=$('#input'), sen
 const sidebar=$('#sidebar'), scrim=$('#scrim');
 const MODEL_CTX=${JSON.stringify(MODEL_CONTEXT)};
 const CHAT_MODELS=${JSON.stringify(MODELS)};
-let currentId=null, currentModel=CHAT_MODELS[0], csrfToken='', userRole='user';
+let currentId=null, currentModel=CHAT_MODELS[0], csrfToken='';
+let canSend=false, canDelete=false, canClear=false;
 let sessionMeta={totalThinkingMs:0,totalPromptTokens:0,totalCompletionTokens:0,totalTokens:0,ctxTokens:0};
 let abortCtrl=null;
 let isStreaming=false;
@@ -267,7 +272,7 @@ function setStreaming(on){
     sendBtn.classList.add('stop');
     sendBtn.type='button';
   }else{
-    sendBtn.disabled=false;
+    sendBtn.disabled=!canSend;
     sendBtn.textContent='发送';
     sendBtn.classList.remove('stop');
     sendBtn.type='submit';
@@ -297,7 +302,7 @@ function renderMsg(role,content,meta){
   if(meta.totalTokens!=null)bits.push('<span>Token '+fmtTok(meta.totalTokens)+'（↑ '+fmtTok(meta.promptTokens)+' / ↓ '+fmtTok(meta.completionTokens)+'）</span>');
   else if(meta.promptTokens!=null||meta.completionTokens!=null)bits.push('<span>Token ↑ '+fmtTok(meta.promptTokens)+' / ↓ '+fmtTok(meta.completionTokens)+'</span>');
   const metaHtml=bits.length?'<div class="msg-meta">'+bits.join('')+'</div>':'';
-  const actions=role==='user'
+  const actions=role==='user'&&canSend
     ?'<div class="msg-actions"><button type="button" class="btn-edit" title="编辑并重发">编辑</button><button type="button" class="btn-resend" title="重新发送">重发</button></div>'
     :'';
   d.innerHTML='<div class="role"><span>'+(role==='user'?'You':'Assistant')+'</span>'+actions+'</div>'+reasoningHtml+'<div class="bubble"></div>'+metaHtml;
@@ -347,7 +352,7 @@ function renderMsg(role,content,meta){
 }
 
 function startEditUser(msgEl){
-  if(isStreaming)return;
+  if(!canSend||isStreaming)return;
   const raw=msgEl.dataset.raw||'';
   msgEl.classList.add('editing');
   const bubble=msgEl.querySelector('.bubble');
@@ -379,14 +384,14 @@ function startEditUser(msgEl){
 }
 
 async function resendFromUser(msgEl){
-  if(isStreaming)return;
+  if(!canSend||isStreaming)return;
   const raw=msgEl.dataset.raw||'';
   if(!raw.trim())return;
   await truncateAfterAndResend(msgEl,raw);
 }
 
 async function truncateAfterAndResend(msgEl,newText){
-  if(isStreaming)return;
+  if(!canSend||isStreaming)return;
   // 删除该用户消息之后的所有 DOM 消息
   let next=msgEl.nextElementSibling;
   while(next){
@@ -402,17 +407,52 @@ async function truncateAfterAndResend(msgEl,newText){
   await sendMessage(newText,{editFrom:true,truncateAfterUser:true});
 }
 
-async function initSecurity(){
-  const r=await fetch('/api/security');
-  if(r.ok){
-    const j=await r.json();
-    csrfToken=j.csrf;
-    userRole=j.role||'user';
-    if(userRole!=='admin'){
-      const delAll=$('#deleteAll');
-      if(delAll)delAll.style.display='none';
-    }
+let noticeTimer;
+function showError(message,login=false){
+  clearTimeout(noticeTimer);
+  document.querySelector('#notice')?.remove();
+  const notice=document.createElement('div');
+  notice.id='notice';
+  notice.className='notice';
+  notice.setAttribute('role','alert');
+  notice.textContent=message;
+  if(login){
+    const link=document.createElement('a');
+    link.href='/auth/login?returnTo=%2Fchat';
+    link.textContent='重新登录';
+    notice.appendChild(link);
   }
+  const close=document.createElement('button');
+  close.type='button';
+  close.textContent='关闭';
+  close.onclick=()=>notice.remove();
+  notice.appendChild(close);
+  document.body.appendChild(notice);
+  noticeTimer=setTimeout(()=>notice.remove(),8000);
+}
+function handleApiError(r){
+  if(r.status===401){
+    canSend=canDelete=canClear=false;
+    sendBtn.disabled=true;
+    input.disabled=true;
+    $('#deleteAll').hidden=true;
+    showError('登录已失效',true);
+  }else if(r.status===403)showError('没有操作权限或安全验证失败');
+  else if(r.status===503)showError('认证中心暂不可用，请稍后重试');
+  else showError('操作失败（'+r.status+'）');
+}
+async function initSecurity(){
+  const r=await fetch('/api/security',{cache:'no-store'});
+  if(!r.ok){handleApiError(r);return false;}
+  const j=await r.json();
+  csrfToken=j.csrf;
+  canSend=j.canSend===true;
+  canDelete=j.canDelete===true;
+  canClear=j.canClear===true;
+  input.disabled=!canSend;
+  sendBtn.disabled=!canSend;
+  $('#deleteAll').hidden=!canClear;
+  return true;
 }
 async function postJSON(url,body,signal){
   return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify(body),signal});
@@ -422,10 +462,9 @@ async function deleteReq(url){
 }
 async function loadChats(){
   const r=await fetch('/api/chats');
-  if(!r.ok)return;
+  if(!r.ok){handleApiError(r);return;}
   const xs=await r.json();
   historyEl.innerHTML='';
-  const canDelete=userRole==='admin';
   xs.forEach(c=>{
     const d=document.createElement('div');
     d.className='item'+(c.id===currentId?' active':'');
@@ -434,7 +473,9 @@ async function loadChats(){
     if(canDelete){
       d.querySelector('.del').onclick=async e=>{
         e.stopPropagation();
-        await deleteReq('/api/chats/'+encodeURIComponent(c.id));
+        if(!canDelete)return;
+        const r=await deleteReq('/api/chats/'+encodeURIComponent(c.id));
+        if(!r.ok){handleApiError(r);return;}
         if(c.id===currentId)newChat();
         loadChats();
       };
@@ -445,7 +486,7 @@ async function loadChats(){
 async function openChat(id){
   if(isStreaming && abortCtrl){try{abortCtrl.abort();}catch{}}
   const r=await fetch('/api/chats/'+encodeURIComponent(id));
-  if(!r.ok)return;
+  if(!r.ok){handleApiError(r);return;}
   const c=await r.json();
   currentId=c.id;
   currentModel=CHAT_MODELS.includes(c.model)?c.model:CHAT_MODELS[0];
@@ -491,19 +532,16 @@ function newChat(){
 $('#newChat').onclick=newChat;
 $('#model').onchange=e=>{currentModel=e.target.value;updateStats();};
 $('#deleteAll').onclick=async()=>{
-  if(userRole!=='admin')return;
+  if(!canClear)return;
   if(!confirm('确定删除全部聊天记录？'))return;
-  await deleteReq('/api/chats');
+  const r=await deleteReq('/api/chats');
+  if(!r.ok){handleApiError(r);return;}
   newChat();
-};
-$('#logout').onclick=async()=>{
-  await fetch('/logout',{method:'POST',headers:{'X-CSRF-Token':csrfToken}});
-  location='/login';
 };
 
 async function sendMessage(text,opts){
   opts=opts||{};
-  if(!text||isStreaming)return;
+  if(!canSend||!text||isStreaming)return;
   currentModel=$('#model').value||currentModel;
   userScrolledUp=false;
   if(!opts.editFrom){
@@ -521,7 +559,8 @@ async function sendMessage(text,opts){
     if(opts.truncateAfterUser)body.truncateAfterUser=true;
     const res=await postJSON('/api/chat',body,abortCtrl.signal);
     if(!res.ok){
-      ui.bubble.textContent=await res.text();
+      handleApiError(res);
+      ui.bubble.textContent='请求失败（'+res.status+'）';
       return;
     }
     if(!res.body){
@@ -640,37 +679,9 @@ sendBtn.addEventListener('click',e=>{
   }
 });
 input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!isStreaming)$('#form').requestSubmit();}};
-(async()=>{await initSecurity();loadChats();updateStats();})();
+(async()=>{try{if(await initSecurity())await loadChats();updateStats();}catch{showError('网络请求失败，请重试');}})();
 </script>`;
-  return page("Chat1017", body, script);
-}
-
-async function sha256(input: string) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, "0")).join("");
-}
-
-/** Returns role ("admin" | "user") or null if not logged in */
-async function sessionUser(c: any): Promise<"admin" | "user" | null> {
-  const token = getCookie(c, "session");
-  if (!token) return null;
-  const raw = await c.env.CHAT_KV.get(`session:${await sha256(token)}`);
-  if (!raw) return null;
-  try {
-    const data = JSON.parse(raw);
-    if (data.user === "admin" || data.user === "user") return data.user;
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-async function rateLimited(env: Env, ip: string) {
-  const key = `rl:login:${await sha256(ip)}`;
-  const n = Number((await env.CHAT_KV.get(key)) || "0");
-  if (n >= 8) return true;
-  await env.CHAT_KV.put(key, String(n + 1), { expirationTtl: 900 });
-  return false;
+  return page("Chat1017", body, accountScript + script);
 }
 
 async function sf(env: Env, messages: any[], model: AllowedModel, stream: boolean) {
@@ -838,73 +849,61 @@ async function persistChat(env: Env, chat: ChatRecord) {
   await saveIndex(env, chat.id, chat.title, chat.updatedAt);
 }
 
-app.get("/", c => c.redirect("/chat"));
-app.get("/login", c => c.html(loginPage()));
-app.post("/login", async c => {
-  const ip = c.req.header("CF-Connecting-IP") || "unknown";
-  if (await rateLimited(c.env, ip)) return c.html(loginPage("Too many login attempts. Try again later."), 429);
-  const form = await c.req.parseBody();
-  const u = String(form.username || "");
-  const p = String(form.password || "");
-  let role: "admin" | "user" | null = null;
-  if (u === c.env.ADMIN_USERNAME && p === c.env.ADMIN_PASSWORD) role = "admin";
-  else if (u === c.env.USER_USERNAME && p === c.env.USER_PASSWORD) role = "user";
-  if (!role) return c.html(loginPage("Invalid credentials."), 401);
-  const token = crypto.randomUUID() + crypto.randomUUID();
-  const csrf = crypto.randomUUID() + crypto.randomUUID();
-  await c.env.CHAT_KV.put(`session:${await sha256(token)}`, JSON.stringify({ user: role, csrf }), {
-    expirationTtl: SESSION_TTL,
-  });
-  setCookie(c, "session", token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: "Lax",
-    path: "/",
-    maxAge: SESSION_TTL,
-  });
-  return c.redirect("/chat");
-});
-app.post("/logout", async c => {
-  if (!(await checkCsrf(c))) return c.redirect("/login");
-  const token = getCookie(c, "session");
-  if (token) await c.env.CHAT_KV.delete(`session:${await sha256(token)}`);
-  deleteCookie(c, "session", { path: "/" });
-  return c.redirect("/login");
-});
-
-app.get("/chat", async c => {
-  if (!(await sessionUser(c))) return c.redirect("/login");
-  return c.html(appPage());
-});
-
-async function checkCsrf(c: any) {
-  const token = getCookie(c, "session");
-  const supplied = c.req.header("X-CSRF-Token");
-  if (!token || !supplied) return false;
-  const raw = await c.env.CHAT_KV.get(`session:${await sha256(token)}`);
-  if (!raw) return false;
+app.use("*", async (c, next) => {
+  c.header("Cache-Control", "no-store");
+  let key: ReturnType<typeof create1017Key>;
   try {
-    return JSON.parse(raw).csrf === supplied;
+    key = create1017Key(c.env);
   } catch {
-    return false;
+    return c.json({ error: "Authentication unavailable" }, 503);
   }
+  const response = await key.handle(c.req.raw);
+  if (response) return response;
+  c.set("key", key);
+  await next();
+});
+
+function requireChatUser(
+  permission: string,
+  options: { page?: boolean; admin?: boolean; write?: boolean } = {}
+) {
+  return createMiddleware<AppEnv>(async (c, next) => {
+    const key = c.get("key");
+    const guard = await key.requireUser(c.req.raw, {
+      mode: options.page ? "page" : "api",
+      permission,
+      ...(options.admin ? { role: "admin" } : {}),
+    });
+    if (!guard.ok) return guard.response;
+    if (guard.user.role !== "admin" && guard.user.role !== "user") {
+      return key.errorResponse(new AuthError("forbidden"));
+    }
+    if (options.write && !(await key.verifyCsrf(c.req.raw))) {
+      return key.errorResponse(new AuthError("forbidden"));
+    }
+    c.set("user", guard.user);
+    await next();
+  });
 }
 
-app.get("/api/security", async c => {
-  const token = getCookie(c, "session");
-  if (!token) return c.json({ error: "Unauthorized" }, 401);
-  const raw = await c.env.CHAT_KV.get(`session:${await sha256(token)}`);
-  if (!raw) return c.json({ error: "Unauthorized" }, 401);
-  try {
-    const data = JSON.parse(raw);
-    return c.json({ csrf: data.csrf, role: data.user === "admin" ? "admin" : "user" });
-  } catch {
-    return c.json({ error: "Unauthorized" }, 401);
-  }
+app.get("/", c => c.redirect("/chat"));
+app.get("/login", c => c.redirect("/auth/login?returnTo=%2Fchat"));
+app.get("/signed-out", c => c.html(signedOutPage()));
+app.get("/chat", requireChatUser("chat.read", { page: true }), c => c.html(appPage()));
+
+app.get("/api/security", requireChatUser("chat.read"), async c => {
+  const key = c.get("key");
+  const user = c.get("user");
+  const admin = key.hasRole(user, "admin");
+  return c.json({
+    csrf: await key.getCsrfToken(c.req.raw),
+    canSend: key.hasPermission(user, "chat.send"),
+    canDelete: admin && key.hasPermission(user, "chat.delete"),
+    canClear: admin && key.hasPermission(user, "chat.clear"),
+  });
 });
 
-app.get("/api/chats", async c => {
-  if (!(await sessionUser(c))) return c.json({ error: "Unauthorized" }, 401);
+app.get("/api/chats", requireChatUser("chat.read"), async c => {
   let xs = await loadIndex(c.env);
   const alive: any[] = [];
   for (const x of xs) {
@@ -922,19 +921,14 @@ app.get("/api/chats", async c => {
   return c.json(alive);
 });
 
-app.get("/api/chats/:id", async c => {
-  if (!(await sessionUser(c))) return c.json({ error: "Unauthorized" }, 401);
+app.get("/api/chats/:id", requireChatUser("chat.read"), async c => {
   const id = decodeURIComponent(c.req.param("id") || "").trim();
   if (!isValidChatId(id)) return c.json({ error: "Invalid id", id }, 400);
   const x = await loadChat(c.env, id);
   return x ? c.json(x) : c.json({ error: "Not found" }, 404);
 });
 
-app.delete("/api/chats/:id", async c => {
-  const role = await sessionUser(c);
-  if (!role) return c.json({ error: "Unauthorized" }, 401);
-  if (role !== "admin") return c.json({ error: "Forbidden: only admin can delete chats" }, 403);
-  if (!(await checkCsrf(c))) return c.json({ error: "CSRF validation failed" }, 403);
+app.delete("/api/chats/:id", requireChatUser("chat.delete", { admin: true, write: true }), async c => {
   const id = decodeURIComponent(c.req.param("id") || "").trim();
   if (!isValidChatId(id)) return c.json({ error: "Invalid id" }, 400);
   await r2Delete(c.env, chatKey(id));
@@ -943,20 +937,14 @@ app.delete("/api/chats/:id", async c => {
   return c.json({ ok: true });
 });
 
-app.delete("/api/chats", async c => {
-  const role = await sessionUser(c);
-  if (!role) return c.json({ error: "Unauthorized" }, 401);
-  if (role !== "admin") return c.json({ error: "Forbidden: only admin can delete chats" }, 403);
-  if (!(await checkCsrf(c))) return c.json({ error: "CSRF validation failed" }, 403);
+app.delete("/api/chats", requireChatUser("chat.clear", { admin: true, write: true }), async c => {
   const xs = await loadIndex(c.env);
   await Promise.all(xs.map(x => r2Delete(c.env, chatKey(x.id))));
   await r2Delete(c.env, indexKey());
   return c.json({ ok: true });
 });
 
-app.post("/api/chat", async c => {
-  if (!(await sessionUser(c))) return c.json({ error: "Unauthorized" }, 401);
-  if (!(await checkCsrf(c))) return c.json({ error: "CSRF validation failed" }, 403);
+app.post("/api/chat", requireChatUser("chat.send", { write: true }), async c => {
 
   const b = await c.req.json<{ chatId?: string; model?: unknown; message?: string; truncateAfterUser?: boolean }>();
   const message = String(b.message || "").trim();
