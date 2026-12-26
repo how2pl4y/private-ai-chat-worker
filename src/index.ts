@@ -171,8 +171,8 @@ const accountScript = '<script type="module" src="/assets/1017k-ui.js"></script>
 
 function signedOutPage() {
   return page(
-    "Chat1017",
-    '<div class="login"><div class="card"><h1>Chat1017</h1><p>已退出登录</p><key1017-login-button theme="dark" return-to="/chat">使用 1017K 统一通行证 登录</key1017-login-button></div></div>',
+    "AI1017",
+    '<div class="login"><div class="card"><h1>AI1017</h1><p>已退出登录</p><key1017-login-button theme="dark" return-to="/chat">使用 1017K 统一通行证 登录</key1017-login-button></div></div>',
     accountScript
   );
 }
@@ -181,7 +181,7 @@ function appPage() {
   const body = `<div class="scrim" id="scrim"></div>
 <div class="shell">
 <aside class="sidebar collapsed" id="sidebar">
-  <div class="brand"><span>Chat1017</span><button type="button" class="close-sb" id="closeSidebar" aria-label="关闭">✕</button></div>
+  <div class="brand"><span>AI1017</span><button type="button" class="close-sb" id="closeSidebar" aria-label="关闭">✕</button></div>
   <button class="new" id="newChat">＋ New Chat</button>
   <div class="history" id="history"></div>
   <div class="footer"><button class="del del-all" id="deleteAll" type="button" hidden>Delete all chats</button></div>
@@ -681,7 +681,7 @@ sendBtn.addEventListener('click',e=>{
 input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!isStreaming)$('#form').requestSubmit();}};
 (async()=>{try{if(await initSecurity())await loadChats();updateStats();}catch{showError('网络请求失败，请重试');}})();
 </script>`;
-  return page("Chat1017", body, accountScript + script);
+  return page("AI1017", body, accountScript + script);
 }
 
 async function sf(env: Env, messages: any[], model: AllowedModel, stream: boolean) {
